@@ -131,7 +131,8 @@ def main():
     CREATE VIRTUAL TABLE vocab USING fts5vocab(fts, 'row');
     ''')
     db.commit()
-    db.execute("INSERT INTO meta VALUES ('schema', ?)", (str(SCHEMA),)); db.commit()
+    db.execute("INSERT INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
+    db.execute("INSERT INTO meta VALUES ('store', ?)", (STORE,)); db.commit()   # which store this index came from
     print('indexed products:', n, '| part-number keys:', db.execute('select count(*) from pn').fetchone()[0], flush=True)
     db.close()
     os.replace(tmp, DB)   # atomic swap: readers never see a half-built index

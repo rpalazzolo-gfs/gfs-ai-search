@@ -109,6 +109,7 @@ class Engine:
         self.ready = os.path.exists(DB_PATH)
         if not self.ready:
             self.vocab, self.vocab_sorted, self.brands, self.count, self.schema = set(), [], {}, 0, 0
+            self.store = None
             self.featured_ids = []
             return
         c = self.conn()
@@ -127,8 +128,11 @@ class Engine:
             "select id from products where image<>'' and sold>0 order by sold desc limit 60")]
         try:
             self.schema = int(c.execute("select value from meta where key='schema'").fetchone()[0])
+            row = c.execute("select value from meta where key='store'").fetchone()
+            self.store = row[0] if row else '30u8hht1vo'     # indexes built before this was recorded came from the sandbox
         except Exception:
             self.schema = 1      # index built before prices were added
+            self.store = '30u8hht1vo'
         c.close()
 
     # ---- typo tolerance
@@ -397,7 +401,8 @@ def index_scheduler():
     if os.path.exists(DB_PATH):
         age = time.time() - os.path.getmtime(DB_PATH)
         INDEX_STATE['last_built'] = int(os.path.getmtime(DB_PATH))
-        if age > 26 * 3600 or ENGINE.schema < sync.SCHEMA:
+        # rebuild when stale, when the layout changed, or when BC_STORE_HASH now names a different store
+        if age > 26 * 3600 or ENGINE.schema < sync.SCHEMA or getattr(ENGINE, 'store', None) != sync.STORE:
             rebuild_index()      # old index keeps serving until the new one is swapped in
     else:
         rebuild_index()
@@ -596,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             return self._send(204, b'', 'text/plain')
         if u.path == '/health':
-            return self._send(200, {'ok': True, 'products': ENGINE.count, 'ai': bool(API_KEY), 'model': MODEL if API_KEY else None,
+            return self._send(200, {'ok': True, 'products': ENGINE.count, 'store': getattr(ENGINE, 'store', None), 'ai': bool(API_KEY), 'model': MODEL if API_KEY else None,
                                     'index': {'ready': ENGINE.ready, **INDEX_STATE}})
         if u.path in ('/', '/index.html'):
             return self._send(200, open(os.path.join(HERE, 'demo.html'), encoding='utf-8').read(), 'text/html')
