@@ -317,7 +317,7 @@ class Engine:
                 bonus += 8
             if (r['availability'] or '') == 'disabled':
                 bonus -= 150         # discontinued: below what can be bought (a part-number hit still wins)
-            bonus += 4 * math.log1p(r['sold'] or 0)
+            bonus += 4 * math.log1p(max(r['sold'] or 0, 0))   # live has some negative total_sold values
             ranked.append((s + bonus, pid))
         ranked.sort(reverse=True)
         out = []
