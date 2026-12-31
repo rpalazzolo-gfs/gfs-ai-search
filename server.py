@@ -56,6 +56,38 @@ def norm(s):
     return re.sub(r'[^a-z0-9]', '', (s or '').lower())
 
 
+def stem(w):
+    """pumps -> pump, nozzles -> nozzle, boxes -> box: enough to match a plural query to a singular name."""
+    w = (w or '').lower()
+    if len(w) > 4 and w.endswith(('ches', 'shes', 'sses', 'xes', 'zes')):
+        return w[:-2]
+    if len(w) > 3 and w.endswith('s') and not w.endswith(('ss', 'us', 'is')):
+        return w[:-1]
+    return w
+
+
+# Words that make a product a part or accessory of something else ("Seal Kit for G20 Pumps").
+PART_WORDS = set('''part replacement repair overhaul rebuild seal gasket oring vane rotor spring pin piston cover cable
+    boot hook cap gear body handle bracket connector rectifier protector chamber crank breaker tray holder support
+    hardware bolt screw washer bushing bearing diaphragm impeller shaft switch decal label assembly base motor key nut
+    clip plug grommet fitting adapter adaptor housing flange bung guard reguard'''.split())
+# Words that can follow the product type and still name the product itself ("Transfer Pump Kit", "Pump Only").
+TYPE_TRAIL = set('kit only package system combo set unit series pack'.split())
+
+
+def split_name(name):
+    """(head, tail, last): head says what the product is (text before "for ..."), tail what it is for,
+    last the head's final word once "w/ ...", "(...)", ", ...", "& ...", "and ..." and words like "Kit"/"Only" are cut."""
+    n = (name or '').lower()
+    parts = re.split(r'\bfor\b', n, maxsplit=1)
+    head, tail = parts[0], (parts[1] if len(parts) > 1 else '')
+    core = re.split(r'\s(?:w/|with|and|&)\s|[(,]', head)[0]
+    words = [stem(w) for w in re.findall(r'[a-z0-9]+', core)]
+    while words and (words[-1] in TYPE_TRAIL or any(ch.isdigit() for ch in words[-1])):
+        words.pop()
+    return head, tail, (words[-1] if words else '')
+
+
 def looks_like_pn(tok):
     t = tok.strip().strip(',.;:()"\'')
     n = norm(t)
@@ -159,7 +191,7 @@ class Engine:
             if not w or w in STOP:
                 continue
             words.append(w)
-        groups = []
+        groups, group_word = [], []
         for i, w in enumerate(words):
             is_last = (i == len(words) - 1)
             w2, fixed = self.correct(w, is_last)
@@ -173,6 +205,7 @@ class Engine:
                     pieces.append('"%s"%s' % (phrase, '*' if (is_last and a == w2) else ''))
             if pieces:
                 groups.append('(' + ' OR '.join(pieces) + ')')
+                group_word.append(w)
         # brand: look at windows of 1-3 words ("veeder root", "cim tek", "franklin fueling")
         wl = [self.correct(w, False)[0] for w in words]
         for size in (3, 2, 1):
@@ -199,11 +232,22 @@ class Engine:
                 except sqlite3.OperationalError:
                     return []
                 return rows
-            rows = run(' AND '.join(groups), 150)
+            # a wide pool for word searches: a brand has hundreds of names with "pump", and the pumps themselves
+            # are often not among the best 150 by text match alone
+            rows = run(' AND '.join(groups), 150 if pn_tokens else 600)
             if len(rows) < 8 and len(groups) > 1:
                 more = run(' OR '.join(groups), 150)
                 seen = {r['rowid'] for r in rows}
                 rows += [r for r in more if r['rowid'] not in seen]
+            if info['brand']:
+                # the brand's own products for the other words, matched on the brand column ("fill-rite" typed
+                # as one word does not match the names' "fill rite")
+                bn = norm(info['brand'])
+                rest = [g for g, w in zip(groups, group_word) if not (len(w) >= 2 and norm(w) in bn)]
+                phrase = ' '.join(re.findall(r'[a-z0-9]+', info['brand'].lower()))
+                expr = 'brand : "%s"' % phrase + (' AND ' + ' AND '.join(rest) if rest else '')
+                seen = {r['rowid'] for r in rows}
+                rows += [r for r in run(expr, 400) if r['rowid'] not in seen]
             if rows:
                 best = max(-r['r'] for r in rows) or 1
                 for r in rows:
@@ -229,6 +273,12 @@ class Engine:
         marks = ','.join('?' * len(ids))
         rows = {r['id']: r for r in c.execute(f'select * from products where id in ({marks})', ids)}
         c.close()
+        # What the shopper wants is the product type in the query ("pumps"). A name like "Seal Kit for G20 Pumps"
+        # mentions it only after "for": that is a part for the type, so it ranks below the type itself,
+        # unless the query asks for a part ("pump seal kit", "gpi parts").
+        brand_n = norm(info['brand'] or '')
+        type_stems = [stem(w) for w in words if not (brand_n and len(w) >= 2 and norm(w) in brand_n)]
+        part_query = any(t in PART_WORDS for t in type_stems)
         ranked = []
         for pid, s in scores.items():
             r = rows.get(pid)
@@ -237,12 +287,28 @@ class Engine:
             bonus = 0
             name_l = ((r['name'] or '') + ' ' + (r['brand'] or '')).lower()
             if words:
-                cov = sum(1 for w in words if w in name_l) / len(words)
+                name_n = norm(name_l)
+                cov = sum(1 for w in words if stem(w) in name_l or norm(w) in name_n) / len(words)
                 bonus += 70 * cov + (25 if cov == 1 else 0)
+            if type_stems:
+                head, tail, last = split_name(r['name'])
+                head_st = {stem(t) for t in re.findall(r'[a-z0-9]+', head)}
+                tail_st = {stem(t) for t in re.findall(r'[a-z0-9]+', tail)}
+                if part_query:
+                    wanted = [t for t in type_stems if t in PART_WORDS]
+                    if all(t in head_st for t in wanted):
+                        bonus += 40
+                else:
+                    if all(t in head_st for t in type_stems) and last == type_stems[-1]:
+                        bonus += 80                                  # the product IS what was asked for
+                    if any(t in tail_st and t not in head_st for t in type_stems):
+                        bonus -= 60                                  # it is "... for <what was asked for>"
+                    if head_st & PART_WORDS:
+                        bonus -= 45                                  # a replacement part / kit
             if pid in phrase_hits:
                 bonus += 45
             if info['brand'] and r['brand'] == info['brand']:
-                bonus += 20
+                bonus += 90          # the shopper named this brand: its products come first
             if (r['stock'] or 0) > 0:
                 bonus += 8
             bonus += 4 * math.log1p(r['sold'] or 0)
