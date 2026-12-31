@@ -311,6 +311,8 @@ class Engine:
                 bonus += 90          # the shopper named this brand: its products come first
             if (r['stock'] or 0) > 0:
                 bonus += 8
+            if (r['availability'] or '') == 'disabled':
+                bonus -= 150         # discontinued: below what can be bought (a part-number hit still wins)
             bonus += 4 * math.log1p(r['sold'] or 0)
             ranked.append((s + bonus, pid))
         ranked.sort(reverse=True)
